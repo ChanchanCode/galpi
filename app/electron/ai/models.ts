@@ -164,10 +164,15 @@ async function agyModelCache(refresh: boolean): Promise<AgyModelsCache> {
 }
 
 // ── agy 모델 자동 선택 ─────────────────────────────────────────────────
-// 번역은 짧은 배치를 많이 돌린다 → 최신 Flash 의 low(thinking 최소). 채팅은 답의 질 → medium.
-// 같은 단계가 없으면 가까운 단계, Flash 가 아예 없으면 아무 Gemini, 그것도 없으면 첫 모델.
+// 구글은 모델 이름을 예고 없이 바꾼다(3.8-flash → 4-neon/carbon/helium/hydrogen). 이름을 알아야 고를 수 있으면
+// 바뀐 날부터 엉뚱한 high 모델로 간다(실측: 배치당 토큰 약 4배) → 이름이 아니라 단계(low…)로 고른다.
 export type ModelKind = "translate" | "chat";
-const AGY_TIERS: Record<ModelKind, string[]> = { translate: ["low", "medium", "high"], chat: ["medium", "low", "high"] };
+const AGY_TIERS: Record<ModelKind, string[]> = {
+  translate: ["minimal", "low", "", "medium", "high", "xhigh"],
+  chat: ["medium", "low", "", "minimal", "high", "xhigh"],
+};
+// 한도를 많이 쓰거나 번역용이 아닌 것 — 다른 Gemini 가 하나라도 있으면 쓰지 않는다.
+const AGY_HEAVY = /(^|-)(pro|ultra|orchestrator|agent|image|audio|live|tts)(-|$)/;
 
 /** "3.8" → [3, 8]. 버전 비교용. */
 export function versionOf(s: string): number[] {
@@ -181,18 +186,99 @@ export function cmpVersion(a: number[], b: number[]): number {
   return 0;
 }
 
-export function pickAgyModel(ids: string[], kind: ModelKind): string | null {
-  const flash = ids
-    .map((id) => {
-      const m = id.match(/^gemini-(\d+(?:\.\d+)*)-flash-(low|medium|high)$/);
-      return m ? { id, ver: versionOf(m[1]), tier: m[2] } : null;
-    })
-    .filter((x): x is { id: string; ver: number[]; tier: string } => !!x);
-  for (const tier of AGY_TIERS[kind]) {
-    const c = flash.filter((f) => f.tier === tier).sort((a, b) => cmpVersion(b.ver, a.ver));
-    if (c.length) return c[0].id;
+interface AgyCandidate { id: string; family: string; tier: string; ver: number[]; light: number }
+function candidate(id: string): AgyCandidate {
+  const m = id.match(/^(.*?)(?:-(minimal|low|medium|high|xhigh))?$/)!;
+  const family = m[1];
+  return {
+    id, family, tier: m[2] ?? "",
+    ver: versionOf(family.match(/\d+(?:\.\d+)*/)?.[0] ?? "0"),
+    light: /flash-?lite|nano/.test(family) ? 2 : /flash|mini/.test(family) ? 1 : 0,
+  };
+}
+
+/**
+ * 후보를 쓸 순서대로. 단계 → (이름에 flash 가 있으면 그쪽) → 최신 버전 → 이름순.
+ * agy 가 목록 순서를 바꿔도 결과가 같다 — 순서에 기대면 실행할 때마다 모델이 바뀌어 같은 문단을 또 번역한다.
+ */
+export function rankAgyModels(ids: string[], kind: ModelKind): string[] {
+  const gemini = ids.filter((id) => id.startsWith("gemini-"));
+  const light = gemini.filter((id) => !AGY_HEAVY.test(id));
+  const pool = light.length ? light : gemini.length ? gemini : ids;
+  const tiers = AGY_TIERS[kind];
+  return pool.map(candidate).sort((a, b) =>
+    tiers.indexOf(a.tier) - tiers.indexOf(b.tier) || b.light - a.light || cmpVersion(b.ver, a.ver) || (a.id < b.id ? -1 : 1),
+  ).map((c) => c.id);
+}
+
+/** measured = 실측으로 고른 번역 모델. 목록에 남아 있을 때만 따르고, 채팅은 같은 계열의 채팅 단계를 쓴다. */
+export function pickAgyModel(ids: string[], kind: ModelKind, measured?: string | null): string | null {
+  const ranked = rankAgyModels(ids, kind);
+  if (measured && ids.includes(measured)) {
+    if (kind === "translate") return measured;
+    const family = candidate(measured).family;
+    const same = ranked.find((id) => candidate(id).family === family);
+    if (same && candidate(same).tier === candidate(ranked[0]).tier) return same;
   }
-  return ids.find((id) => id.startsWith("gemini-")) ?? ids[0] ?? null;
+  return ranked[0] ?? null;
+}
+
+// ── 실측 선택(agyProbe) — agy-pick.json ────────────────────────────────
+export interface ProbeResult { model: string; tokens: number; ms: number }
+interface AgyPick { key: string; model: string; ts: number; results: ProbeResult[] }
+const MAX_PROBES = 5;
+// 배포 시점 목록의 실측값(2026-12-27, 실제 논문 5배치 평균). 후보 목록이 이것과 같을 때만 쓴다 — 목록이 바뀌면 앱이 다시 잰다.
+export const SEED_PICK: AgyPick = {
+  key: "gemini-4-carbon-low,gemini-4-hydrogen-low,gemini-4-neon-low,gemini-helium-low",
+  model: "gemini-helium-low",
+  ts: 0,
+  results: [
+    { model: "gemini-4-carbon-low", tokens: 1689, ms: 16894 },
+    { model: "gemini-helium-low", tokens: 1819, ms: 7925 },
+    { model: "gemini-4-hydrogen-low", tokens: 2169, ms: 8905 },
+    { model: "gemini-4-neon-low", tokens: 3841, ms: 23524 }, // 1배치
+  ],
+};
+let pick: AgyPick | null | undefined; // undefined = 파일을 아직 안 읽음
+
+/** 잴 후보 — 계열마다 가장 낮은 단계 하나. 가장 낮은 단계가 다른 계열보다 높으면(예: high 뿐) 뺀다. */
+export function probeCandidates(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const firsts = rankAgyModels(ids, "translate").map(candidate).filter((c) => !seen.has(c.family) && !!seen.add(c.family));
+  return firsts.filter((c) => c.tier === firsts[0].tier).slice(0, MAX_PROBES).map((c) => c.id);
+}
+
+/** 토큰이 가장 적은 것. 30% 안쪽 차이는 응답마다 흔들리는 폭이라 그 안에서는 빠른 것을 고른다. */
+export function choosePick(results: ProbeResult[]): string | null {
+  if (!results.length) return null;
+  const min = Math.min(...results.map((r) => r.tokens));
+  return results.filter((r) => r.tokens <= min * 1.3).sort((a, b) => a.ms - b.ms)[0].model;
+}
+
+const pickFile = () => path.join(appSupportDir(), "agy-pick.json");
+const pickKey = (ids: string[]) => probeCandidates(ids).sort().join(",");
+async function loadPick(): Promise<AgyPick | null> {
+  if (pick === undefined) {
+    try {
+      const j = JSON.parse(await fs.readFile(pickFile(), "utf8")) as AgyPick;
+      pick = j && AGY_MODEL_RE.test(String(j.model)) ? j : null;
+    } catch {
+      pick = null;
+    }
+  }
+  return pick;
+}
+async function pickFor(ids: string[]): Promise<AgyPick | null> {
+  const saved = await loadPick();
+  const key = pickKey(ids);
+  return saved?.key !== key && SEED_PICK.key === key ? SEED_PICK : saved;
+}
+export async function needsProbe(ids: string[]): Promise<boolean> {
+  return probeCandidates(ids).length > 1 && (await pickFor(ids))?.key !== pickKey(ids);
+}
+export async function savePick(ids: string[], model: string, results: ProbeResult[]): Promise<void> {
+  pick = { key: pickKey(ids), model, ts: Date.now(), results };
+  await atomicWriteJson(pickFile(), pick);
 }
 
 /**
@@ -204,7 +290,7 @@ export async function resolveAgyModel(kind: ModelKind, explicit?: string): Promi
   const { models, live } = await agyModels(false);
   const ids = models.map((m) => m.id);
   if (want && AGY_MODEL_RE.test(want) && (ids.includes(want) || !live)) return { model: want, auto: false };
-  return { model: pickAgyModel(ids, kind) ?? AGY_LAST_RESORT, auto: true };
+  return { model: pickAgyModel(ids, kind, (await pickFor(ids))?.model) ?? AGY_LAST_RESORT, auto: true };
 }
 
 /** agy 모델 id → 짧은 표시명(목록에 있으면 그 라벨). */

@@ -111,6 +111,9 @@ body { background: var(--bg); color: var(--fg); font-family: var(--font-family);
 /* 미니 모달(이름 입력 / 폴더 선택) */
 .mini-modal { width: 340px; max-width: 90vw; background: var(--bg); color: var(--fg); border: 1px solid var(--rule); border-radius: 14px; padding: 18px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 16px 48px rgba(0,0,0,0.4); }
 .mini-modal input { padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); color: var(--fg); font-size: 0.95rem; }
+.mini-modal.doc-meta { width: 520px; }
+.mini-modal.doc-meta label { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; opacity: 0.9; }
+.mini-modal input[aria-invalid="true"] { border-color: #d64545; }
 .mini-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .mini-modal.picker .picker-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; border: 1px solid var(--rule); border-radius: 8px; padding: 6px; }
 .picker-row { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 7px; color: var(--fg); cursor: pointer; font-size: 0.88rem; padding: 7px 10px; }

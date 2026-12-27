@@ -34,6 +34,7 @@ export interface TranslationApi {
   refreshPlan: () => void;
 }
 
+const FILL_ATTEMPTS = 2;
 export const TR_WIDTH_MIN = 220;
 export const TR_WIDTH_MAX = 720;
 export const TR_WIDTH_DEFAULT = 380;
@@ -48,7 +49,8 @@ export function useTranslation(docId: string | null, docTitle: string, blocks: T
   const [redoing, setRedoing] = useState<Set<string>>(new Set());
   const [width, setWidthState] = useState(TR_WIDTH_DEFAULT);
   const [cacheReady, setCacheReady] = useState(false);
-  const fillState = useRef({docId,attempts:0,busy:false});
+  // main 이 빠진 문단을 스스로 다시 요청하므로 여기서는 문단 구성·켜짐이 바뀔 때마다 2번까지만 채운다.
+  const fillState = useRef({docId,key:"",attempts:0,busy:false});
   const currentDoc = useRef(docId);
   currentDoc.current = docId;
   const blocksRef = useRef(blocks);
@@ -58,7 +60,7 @@ export function useTranslation(docId: string | null, docTitle: string, blocks: T
   // 문서가 바뀌면 전부 리셋. 번역 표시는 문서에 묶인다.
   useEffect(() => {
     setCacheReady(false);
-    fillState.current = {docId,attempts:0,busy:false};
+    fillState.current = {docId,key:"",attempts:0,busy:false};
     setEntries(new Map());
     setProgress(null);
     setPlan(null);
@@ -172,7 +174,11 @@ export function useTranslation(docId: string | null, docTitle: string, blocks: T
 
   useEffect(() => {
     const state = fillState.current;
-    if (!on || !docId || !cacheReady || running || state.busy || state.attempts >= 3) return;
+    // 끄면 초기화 — 한도에 걸려 멈춘 뒤에도 T 를 다시 켜면 남은 문단부터 이어진다.
+    // 추출 중에는 문단이 계속 늘어난다. 늘 때마다 횟수를 새로 세지 않으면 뒤쪽 쪽들이 영영 비어 있다.
+    const key = on ? `${docId}|${blocks.length}` : "";
+    if (state.key !== key) { state.key = key; state.attempts = 0; }
+    if (!on || !docId || !cacheReady || running || state.busy || state.attempts >= FILL_ATTEMPTS) return;
     const pending = blocks.filter((b)=>!b.tableNote && !translatedText(b,entries.get(b.id)));
     if (!pending.length) return;
     state.busy = true;
@@ -182,7 +188,7 @@ export function useTranslation(docId: string | null, docTitle: string, blocks: T
       .then(async(result)=>{
         if (currentDoc.current !== docId) return;
         setProgress(result);
-        if (result.state === "canceled" || (result.error && ["auth","rate_limit","breaker"].includes(result.error.kind))) state.attempts=3;
+        if (result.state === "canceled" || (result.error && ["auth","rate_limit","breaker"].includes(result.error.kind))) state.attempts=FILL_ATTEMPTS;
         // The IPC result can arrive before the last block event. Reconcile persisted
         // results before releasing the fill lock so that note is not requested twice.
         const cached = await window.paperAPI.cachedTranslations(docId, pending);
@@ -192,11 +198,11 @@ export function useTranslation(docId: string | null, docTitle: string, blocks: T
           for (const [id, value] of Object.entries(cached)) next.set(id, value);
           return next;
         });
-      }).catch(()=>{state.attempts=3;}).finally(()=>{
+      }).catch(()=>{state.attempts=FILL_ATTEMPTS;}).finally(()=>{
         state.busy=false;
-        if (currentDoc.current===docId) setRunning(false);
+        if (currentDoc.current===docId) { setRunning(false); refreshPlan(); }
       });
-  }, [on,docId,docTitle,cacheReady,running,blocks,entries]);
+  }, [on,docId,docTitle,cacheReady,running,blocks,entries,refreshPlan]);
 
   const cancel = useCallback(() => {
     if (!docId) return;

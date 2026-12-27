@@ -3,6 +3,10 @@
 // **키는 블록 id 가 아니라 텍스트 해시다.** 블록 id 는 읽기 순서 인덱스라(build_document.py:97)
 // 재추출 때 앞에서 블록 하나만 늘어도 뒤가 전부 밀린다. 텍스트가 같으면 번역도 같다.
 //
+// **모델·프롬프트가 바뀌어도 이미 있는 번역은 다시 쓴다.** 예전에는 정확히 같은 키만 봐서, agy 가 모델 이름을 바꾸거나
+// 자동 선택이 다른 모델을 고르는 순간 논문 전체를 처음부터 다시 번역했다(실측 2026-12-27: 하루 토큰의 1/3).
+// 새로 번역하고 싶으면 force(전체 재번역)를 쓴다 — 같은 원문이면 가장 최근 번역이 보인다.
+//
 // 키에 들어가는 것: 정규화 텍스트 · 대상언어 · 모델 · 프롬프트 버전 · **마스킹 규칙 버전**.
 // 마스킹 규칙이 바뀌면 같은 원문이라도 모델이 보는 텍스트가 달라지므로 캐시가 무효다(D23).
 import crypto from "node:crypto";
@@ -46,6 +50,9 @@ export function cacheKey(text: string, ctx: CacheContext): string {
   return crypto.createHash("sha256").update(material).digest("hex").slice(0, 40);
 }
 
+// 지금까지 나간 프롬프트 버전 — 이 버전들로 만든 번역은 형식이 같아 그대로 쓸 수 있다.
+export const COMPATIBLE_PROMPTS = ["blk-full-1", "blk-prefix-1"];
+
 interface CacheFile {
   v: 1;
   entries: Record<string, CacheEntry>;
@@ -53,6 +60,7 @@ interface CacheFile {
 
 export class TranslationCache {
   private entries: Record<string, CacheEntry> = {};
+  private models = new Set<string>(); // 캐시에 들어 있는 모델 — 키에 모델이 섞여 있어 하나씩 맞춰 본다
   private dirty = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private writeChain: Promise<unknown> = Promise.resolve();
@@ -64,6 +72,7 @@ export class TranslationCache {
     try {
       const raw = JSON.parse(await fs.readFile(c.file(), "utf8")) as CacheFile;
       if (raw && raw.v === 1 && raw.entries) c.entries = raw.entries;
+      for (const e of Object.values(c.entries)) if (e?.model) c.models.add(e.model);
     } catch {
       /* 아직 없음 */
     }
@@ -78,16 +87,21 @@ export class TranslationCache {
     return Object.keys(this.entries).length;
   }
 
+  // 같은 원문의 번역 중 가장 최근 것(모델 무관).
   get(text: string, ctx: CacheContext): CacheEntry | null {
-    return this.entries[cacheKey(text, ctx)] ?? null;
-  }
-
-  has(text: string, ctx: CacheContext): boolean {
-    return cacheKey(text, ctx) in this.entries;
+    let best = this.entries[cacheKey(text, ctx)] ?? null;
+    for (const model of this.models) {
+      for (const promptVersion of new Set([ctx.promptVersion, ...COMPATIBLE_PROMPTS])) {
+        const e = this.entries[cacheKey(text, { ...ctx, model, promptVersion })];
+        if (e && (!best || e.ts > best.ts)) best = e;
+      }
+    }
+    return best;
   }
 
   set(text: string, ctx: CacheContext, entry: CacheEntry): void {
     this.entries[cacheKey(text, ctx)] = entry;
+    this.models.add(ctx.model);
     this.dirty = true;
     this.schedule();
   }
@@ -96,7 +110,7 @@ export class TranslationCache {
   lookupAll(blocks: { id: string; text: string }[], ctx: CacheContext): Record<string, CacheEntry> {
     const out: Record<string, CacheEntry> = {};
     for (const b of blocks) {
-      const e = this.entries[cacheKey(b.text, ctx)];
+      const e = this.get(b.text, ctx);
       if (e) out[b.id] = e;
     }
     return out;

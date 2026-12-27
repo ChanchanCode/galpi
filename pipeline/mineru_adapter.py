@@ -55,6 +55,57 @@ class RawBlock:
 # ── MinerU 실행 ────────────────────────────────────────────────────────────
 
 
+class MineruServer:
+    """문서 하나를 추출하는 동안 MinerU 서버를 하나만 띄워 청크마다 재사용한다.
+
+    CLI 는 --api-url 이 없으면 청크마다 임시 서버를 새로 띄우고 모델을 다시 올린다(청크당 10초 이상).
+    서버를 못 띄우면 url 이 None 이고, 호출측은 예전처럼 CLI 만으로 돈다.
+    """
+
+    def __init__(self) -> None:
+        self.url: str | None = None
+        self._server = None
+
+    def __enter__(self) -> "MineruServer":
+        try:
+            import time
+
+            import httpx
+            from mineru.cli.api_client import LocalAPIServer
+
+            self._server = LocalAPIServer()
+            url = self._server.start()
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                if self._server.process is None or self._server.process.poll() is not None:
+                    raise RuntimeError("서버가 바로 종료됨")
+                try:
+                    if httpx.get(f"{url}/health", timeout=2).status_code == 200:
+                        self.url = url
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.3)
+            if self.url is None:
+                raise RuntimeError("서버 기동 시간 초과")
+        except Exception as exc:  # noqa: BLE001 — 가속일 뿐이다. 안 되면 기존 방식으로.
+            print(f"[mineru] 서버 재사용 불가, 청크별 실행: {exc}")
+            self.stop()
+        return self
+
+    def stop(self) -> None:
+        self.url = None
+        server, self._server = self._server, None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[mineru] 서버 종료 실패: {exc}")
+
+    def __exit__(self, *_exc) -> None:
+        self.stop()
+
+
 def run_mineru(
     pdf_path: Path,
     workdir: Path,
@@ -63,11 +114,12 @@ def run_mineru(
     start: int | None = None,
     end: int | None = None,
     out_subdir: str = "mineru",
+    server: MineruServer | None = None,
 ) -> Path:
     """MinerU CLI 실행. 출력 폴더(작업 폴더 내 mineru 산출물 루트)를 반환.
 
-    검증된 환경: MinerU 3.4.0 (설치 시점 최신). 명세 §3 메모대로 버전은
-    하드코딩하지 않고 설치본에 맞춤. 3.4.0 백엔드:
+    검증된 환경: MinerU 3.4.2 (requirements.txt 에 고정). 4.x 는 CLI 가
+    하위 명령 구조로 바뀌어 이 호출이 동작하지 않는다. 3.4.x 백엔드:
       pipeline | vlm-engine | hybrid-engine | vlm-http-client | hybrid-http-client
     (명세의 `vlm-mlx-engine` 은 구버전 명칭 — 3.4.0엔 없음.)
 
@@ -75,7 +127,7 @@ def run_mineru(
       - "auto": Apple Silicon → hybrid-engine (기본·최고정확도, MLX 자동가속),
                 그 외 → pipeline (CPU/CUDA 범용)
       - 명시 지정 가능.
-    effort: hybrid-* 백엔드에서만 유효. 품질 최우선이므로 기본 "high"
+    effort: hybrid-* 백엔드에서만 유효. 품질 최우선이므로 CLI 기본은 "high". 앱(extract.py)은 "medium" — 실측(디지털·수식·스캔 3편) 본문 단어 99.95% 이상·표 숫자 100% 일치에 약 40% 빠름
             (이미지/차트 분석 포함, 느리지만 정확).
 
     MLX 가속: Apple Silicon에서 mlx/mlx_vlm 설치 시 vlm/hybrid 엔진이 자동 사용.
@@ -100,6 +152,11 @@ def run_mineru(
     if end is not None:
         cmd += ["-e", str(end)]
     print(f"[mineru] running: {' '.join(cmd)}")
+    if server is not None and server.url:
+        if subprocess.run(cmd + ["--api-url", server.url]).returncode == 0 and find_output_files(out_dir).get("content_list"):
+            return out_dir
+        print("[mineru] 서버 경유 실패 — 이 청크부터 CLI 로 다시 실행")
+        server.stop()
     subprocess.run(cmd, check=True)
     return out_dir
 

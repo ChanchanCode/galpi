@@ -9,6 +9,7 @@ import { bilingualPdfFilename, type CoverEvidence } from "../src/export/pdfFilen
 import type { PaperDocument } from "../src/types";
 import { atomicWriteJson } from "./settings";
 import { saveNewPdf } from "./pdfFiles";
+import { withDocMeta } from "./docMeta";
 
 interface PdfWorkerOptions {
   preloadPath?: string;
@@ -60,7 +61,7 @@ export async function saveAutomaticPdf(docId: string): Promise<string> {
     const bytes = await renderBilingualPdf(request, ctrl.signal);
     ctrl.signal.throwIfAborted();
     const doc: PaperDocument = JSON.parse(await fs.readFile(path.join(docDir, "document.json"), "utf8"));
-    savedPath = await saveNewPdf(automaticPdfDirectory(), bilingualPdfFilename(doc, await filenameEvidence(doc, docDir)), bytes, ctrl.signal);
+    savedPath = await saveNewPdf(automaticPdfDirectory(), bilingualPdfFilename(withDocMeta(doc, docDir), await filenameEvidence(doc, docDir)), bytes, ctrl.signal);
     ctrl.signal.throwIfAborted();
     await atomicWriteJson(path.join(docDir, "auto-pdf.json"), { path: savedPath, savedAt: new Date().toISOString() });
     return savedPath;
@@ -172,7 +173,7 @@ export function registerPdfExport(options: PdfWorkerOptions = {}) {
       const win = BrowserWindow.fromWebContents(event.sender);
       const docDir = path.join(docsRoot(), request.docId);
       const doc: PaperDocument = JSON.parse(await fs.readFile(path.join(docDir, "document.json"), "utf8"));
-      const name = bilingualPdfFilename(doc, await filenameEvidence(doc, docDir));
+      const name = bilingualPdfFilename(withDocMeta(doc, docDir), await filenameEvidence(doc, docDir));
       const options = { title: "원문 + 번역 PDF 저장", defaultPath: path.join(app.getPath("downloads"), name),
         filters: [{ name: "PDF", extensions: ["pdf"] }] };
       const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);

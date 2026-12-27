@@ -34,6 +34,38 @@ test("agy: 같은 단계가 없으면 가까운 단계, Flash 가 없으면 아�
   assert.equal(M.pickAgyModel([], "chat"), null);
 });
 
+// agy 1.6.4 실측 목록 (2026-12-27) — flash 라는 이름이 없어졌다
+const AGY_RENAMED = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-carbon-medium",
+  "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-helium-high", "gemini-helium-low", "gemini-4-hydrogen-high", "gemini-4-hydrogen-low",
+  "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "claude-sonnet-5-5-low"];
+
+test("agy: 이름이 바뀌어도 low/medium 을 고르고, 목록 순서가 바뀌어도 같은 모델", () => {
+  const t = M.pickAgyModel(AGY_RENAMED, "translate"), c = M.pickAgyModel(AGY_RENAMED, "chat");
+  assert.match(t, /^gemini-.*-low$/);
+  assert.match(c, /^gemini-.*-medium$/);
+  assert.equal(M.pickAgyModel([...AGY_RENAMED].reverse(), "translate"), t);
+  assert.equal(M.pickAgyModel([...AGY_RENAMED].sort(), "chat"), c);
+  assert.ok(M.rankAgyModels(AGY_RENAMED, "translate").every((id) => !/orchestrator|claude/.test(id)));
+});
+
+test("agy 실측: 계열별 low 만 재고, 토큰이 비슷하면 빠른 쪽, 채팅은 같은 계열 medium", () => {
+  const c = M.probeCandidates(AGY_RENAMED);
+  assert.deepEqual([...c].sort(), ["gemini-4-carbon-low", "gemini-4-hydrogen-low", "gemini-4-neon-low", "gemini-helium-low"]);
+  const best = M.choosePick([
+    { model: "gemini-4-carbon-low", tokens: 1532, ms: 15486 }, { model: "gemini-4-hydrogen-low", tokens: 1465, ms: 7102 },
+    { model: "gemini-helium-low", tokens: 1983, ms: 5000 }, { model: "gemini-4-neon-low", tokens: 3841, ms: 23524 },
+  ]);
+  assert.equal(best, "gemini-4-hydrogen-low");
+  assert.equal(M.pickAgyModel(AGY_RENAMED, "translate", best), best);
+  assert.equal(M.pickAgyModel([...AGY_RENAMED, "gemini-4-hydrogen-medium"], "chat", best), "gemini-4-hydrogen-medium");
+  assert.match(M.pickAgyModel(AGY_RENAMED, "chat", best), /-medium$/); // 같은 계열에 medium 이 없으면 high 로 가지 않는다
+  assert.equal(M.pickAgyModel(AGY_NOW, "translate", best), "gemini-3.8-flash-low"); // 고른 모델이 사라졌다
+  assert.equal(M.choosePick([]), null);
+  // 배포에 넣은 실측값: 후보 목록이 같을 때만 맞고, 그 수치로 고른 모델과 일치한다
+  assert.equal(M.SEED_PICK.key, [...c].sort().join(","));
+  assert.equal(M.choosePick(M.SEED_PICK.results), M.SEED_PICK.model);
+});
+
 test("route: auto 를 받고, 예전 경로 형식도 그대로", () => {
   assert.deepEqual(M.parseRoute("auto"), { kind: "auto" });
   assert.deepEqual(M.parseRoute("agy:gemini-3.8-flash-medium"), { kind: "agy", model: "gemini-3.8-flash-medium" });

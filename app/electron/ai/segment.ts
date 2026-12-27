@@ -269,12 +269,35 @@ export function parseBlocksJson(text: string): RawBlockResult[] {
     if (!Array.isArray(j)) throw new Error("배열이 아님");
     return j as RawBlockResult[];
   } catch (err) {
+    // 모델이 \$ · \% · \alpha 처럼 JSON 에 없는 이스케이프를 그대로 내면 배열 전체가 깨진다 → 백슬래시만 고쳐 다시 읽는다.
+    try {
+      const j = JSON.parse(fixEscapes(t));
+      if (Array.isArray(j)) return j as RawBlockResult[];
+    } catch {
+      /* 다른 이유로 깨졌다 */
+    }
     // 배치가 크면 응답이 출력 한도에서 잘려 배열이 안 닫힌다. 통째로 버리면 그 배치의
     // 블록이 **전부** 날아가므로, 온전히 닫힌 객체만 건져 낸다(실측: 26배치 중 1개 실패 → 5블록 손실).
     const salvaged = salvageObjects(raw);
     if (salvaged.length) return salvaged;
     throw err;
   }
+}
+
+/** JSON 이 허용하지 않는 백슬래시(\$, \%, \(, \alpha …)를 이중으로 바꾼다. 올바른 이스케이프는 그대로 둔다. */
+export function fixEscapes(t: string): string {
+  return t.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])|\\/g, (m, ok) => (ok ? m : "\\\\"));
+}
+
+function parseObject(s: string): RawBlockResult | null {
+  for (const v of [s, fixEscapes(s)]) {
+    try {
+      return JSON.parse(v) as RawBlockResult;
+    } catch {
+      /* 다음 */
+    }
+  }
+  return null;
 }
 
 // 최상위 배열 안에서 균형 잡힌 { … } 만 골라 파싱한다. 문자열 안의 중괄호·이스케이프를 센다.
@@ -299,11 +322,8 @@ function salvageObjects(t: string): RawBlockResult[] {
     } else if (c === "}") {
       depth -= 1;
       if (depth === 0 && start >= 0) {
-        try {
-          out.push(JSON.parse(t.slice(start, i + 1)) as RawBlockResult);
-        } catch {
-          /* 이 조각은 버린다 */
-        }
+        const o = parseObject(t.slice(start, i + 1));
+        if (o) out.push(o); // 못 읽는 조각은 버린다 — 빠진 블록은 translateDoc 이 다시 요청한다
         start = -1;
       }
     }

@@ -58,7 +58,7 @@
 
 | 영역 | 선택 | 비고 |
 |---|---|---|
-| 추출 엔진 | **MinerU** (`pip install "mineru[all]"`) | Apple Silicon에서 MLX 백엔드 가속. LaTeX 수식 + HTML 표 출력. |
+| 추출 엔진 | **MinerU** (`pip install "mineru[all]==3.4.2"`) | Apple Silicon에서 MLX 백엔드 가속. LaTeX 수식 + HTML 표 출력. |
 | 페이지 래스터화 | **PyMuPDF (fitz)** | 페이지를 고DPI PNG로. crop 좌표 계산에도 사용. |
 | 추출 오케스트레이션 | Python 3.11+ CLI 스크립트 | 단순 CLI. 입력 PDF → 출력 폴더. |
 | 데스크톱 셸 | **Electron** | macOS `.app` 패키징. |

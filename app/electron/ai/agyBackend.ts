@@ -145,6 +145,12 @@ export async function poolFor(kind: AgyPoolKind, model: string): Promise<AgyPool
   const { home } = await activeAccount();
   return getPool(poolOptions(kind, home), model);
 }
+/** 번역 풀의 대기 프로세스 수. 이미 떠 있는 풀에만 건다(API 키 엔진이면 풀이 없다). */
+let translateSpares = 1;
+export function setTranslateSpares(n: number): void {
+  translateSpares = n;
+  void activeAccount().then(({ home }) => findPool(poolOptions("translate", home))?.setSpareTarget(translateSpares)).catch(() => {});
+}
 export function disposePool(): void {
   disposeAllPools();
 }
@@ -266,6 +272,7 @@ export class AgyBackend implements AIBackend {
         ? `${opts.system}\n\n---\n\n${opts.user}`
         : opts.user;
     const pool = getPool(poolOptions(chat ? "chat" : "translate", home), model);
+    if (!chat) pool.setSpareTarget(translateSpares);
 
     // 풀은 델타를 콜백으로 준다 → 제너레이터로 옮기기 위한 작은 큐.
     const queue: string[] = [];

@@ -68,6 +68,7 @@ export function liveConversationIds(): string[] {
 export class AgyPool {
   private spares: Session[] = [];
   private spawning = 0;
+  private waiters: ((s: Session | null) => void)[] = []; // 지금 뜨고 있는 스페어를 기다리는 턴
   private consecutiveFailures = 0;
   private lastError = "";
   private disposed = false;
@@ -94,6 +95,12 @@ export class AgyPool {
     this.spares = [];
   }
 
+  /** 동시 턴 수에 맞춰 대기 프로세스 수를 바꾼다. 줄이면 남는 것을 바로 정리한다. */
+  setSpareTarget(n: number): void {
+    this.spareTarget = Math.max(1, Math.min(4, Math.floor(n) || 1));
+    while (this.spares.length > this.spareTarget) this.kill(this.spares.pop()!);
+  }
+
   // 미리 데워 둔다. 실패해도 조용히 — 다음 요청 때 다시 시도한다.
   warm(): void {
     if (this.disposed) return;
@@ -109,6 +116,7 @@ export class AgyPool {
   private async spawnSpare(): Promise<void> {
     const backoff = BACKOFF_MS[Math.min(this.consecutiveFailures, BACKOFF_MS.length - 1)];
     this.spawning += 1;
+    let got: Session | null = null;
     try {
       if (backoff) await new Promise((r) => setTimeout(r, backoff));
       if (this.disposed) return;
@@ -116,6 +124,10 @@ export class AgyPool {
       this.consecutiveFailures = 0;
       // 기동 6초 사이에 풀이 폐기됐으면(계정 전환 등) 넣지 말고 버린다 — 안 그러면 5분간 고아로 산다.
       if (this.disposed) return this.kill(s);
+      if (this.waiters.length) {
+        got = s; // 기다리는 턴에 바로 넘긴다
+        return;
+      }
       s.idleTimer = setTimeout(() => {
         this.spares = this.spares.filter((x) => x !== s);
         this.kill(s);
@@ -126,6 +138,8 @@ export class AgyPool {
       this.lastError = String((err as Error)?.message ?? err);
     } finally {
       this.spawning -= 1;
+      // 실패했으면 null — 기다리던 턴이 직접 띄우고 원인을 그대로 받는다.
+      if (got || this.waiters.length > this.spawning) this.waiters.shift()?.(got);
     }
   }
 
@@ -255,6 +269,15 @@ export class AgyPool {
       return s;
     }
     if (s) this.kill(s);
+    // 이미 뜨고 있는 스페어가 있으면 하나 더 띄우지 말고 그걸 받는다.
+    if (!this.consecutiveFailures && this.spawning > this.waiters.length) {
+      const w = await new Promise<Session | null>((r) => this.waiters.push(r));
+      if (w && !w.dead && w.model === this.model) {
+        this.warm();
+        return w;
+      }
+      if (w) this.kill(w);
+    }
     const fresh = await this.create();
     this.consecutiveFailures = 0;
     this.warm();
@@ -405,11 +428,11 @@ function n(v: unknown): number {
 }
 
 // agy usage → 앱 정규형. REST 와 같은 규칙: in 은 캐시 미적중분만.
-// (thinking 이 output 에 포함되는지는 실측에서 둘 다 0 이라 미확인 — 별도 필드로 오므로 배타로 본다.)
+// output_tokens 는 thinking 을 **포함한다**(실측 2026-12-27: 출력 5.6천 자에 output 10,588 · thinking 8,672) → 빼서 배타로 둔다.
 function addUsage(dst: TokenUsage, u: any): void {
   const cache = n(u.cache_read_tokens);
   dst.in += Math.max(0, n(u.input_tokens) - cache);
-  dst.out += n(u.output_tokens);
+  dst.out += Math.max(0, n(u.output_tokens) - n(u.thinking_tokens));
   dst.think += n(u.thinking_tokens);
   dst.cache_read += cache;
 }

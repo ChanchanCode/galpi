@@ -116,20 +116,25 @@ def run_streaming(args, pdf_path: Path, doc_id: str, workdir: Path) -> int:
     chunk = args.chunk if args.chunk and args.chunk > 0 else n
     all_raw = []
     try:
-        for ci, s in enumerate(range(0, n, chunk)):
-            e = min(s + chunk, n) - 1  # -e inclusive, 0-indexed
-            sub = f"mineru/chunk-{s:03d}-{e:03d}"
-            mineru_out = mineru_adapter.run_mineru(
-                pdf_path, workdir, backend=args.backend, effort=args.effort,
-                start=s, end=e, out_subdir=sub,
-            )
-            all_raw.extend(mineru_adapter.parse(mineru_out, page_offset=s))
-            collect_assets(mineru_out, workdir)
-            document = build_document.build_document(doc_id, all_raw, pages, **meta)
-            remap_asset_paths(document)
-            build_document.write_document(document, workdir)
-            write_status(workdir, "extracting", e + 1, n)
-            print(f"[extract] chunk {ci+1}: pages {s+1}-{e+1}/{n}, blocks={len(all_raw)}")
+        with mineru_adapter.MineruServer() as server:
+            for ci, s in enumerate(range(0, n, chunk)):
+                e = min(s + chunk, n) - 1  # -e inclusive, 0-indexed
+                sub = f"mineru/chunk-{s:03d}-{e:03d}"
+                mineru_out = mineru_adapter.run_mineru(
+                    pdf_path, workdir, backend=args.backend, effort=args.effort,
+                    start=s, end=e, out_subdir=sub, server=server,
+                )
+                all_raw.extend(mineru_adapter.parse(mineru_out, page_offset=s))
+                collect_assets(mineru_out, workdir)
+                if s == 0 and not meta["authors"]:  # 스캔본 — 글자층이 없어 추출된 글에서 찾는다
+                    first = [b for b in all_raw if b.page_idx == 0 and b.text]
+                    head = meta["title"] or next((b.text for b in first if b.type == "title"), None)
+                    meta["authors"] = paper_meta.authors_from_blocks([b.text for b in first], head)
+                document = build_document.build_document(doc_id, all_raw, pages, **meta)
+                remap_asset_paths(document)
+                build_document.write_document(document, workdir)
+                write_status(workdir, "extracting", e + 1, n)
+                print(f"[extract] chunk {ci+1}: pages {s+1}-{e+1}/{n}, blocks={len(all_raw)}")
     except Exception:
         write_status(workdir, "error", 0, n)
         raise
@@ -151,8 +156,8 @@ def main() -> int:
                     help="벡터 페이지 SVG 추출을 끈다(디버그용).")
     ap.add_argument("--backend", default="auto",
                     help="MinerU 백엔드 (auto|hybrid-engine|vlm-engine|pipeline)")
-    ap.add_argument("--effort", default="high", choices=["medium", "high"],
-                    help="hybrid 백엔드 정밀도 (기본 high=품질 우선)")
+    ap.add_argument("--effort", default="medium", choices=["medium", "high"],
+                    help="hybrid 백엔드 정밀도 (기본 medium)")
     ap.add_argument("--chunk", type=int, default=6,
                     help="페이지 스트리밍 청크 크기(기본 6). 0이면 전체를 한 번에.")
     ap.add_argument("--inspect", action="store_true",

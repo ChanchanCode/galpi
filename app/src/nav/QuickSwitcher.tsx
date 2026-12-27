@@ -13,23 +13,10 @@ interface Props {
 export function QuickSwitcher({ docs, currentId, onOpen, onClose }: Props) {
   const [q, setQ] = useState("");
   const [idx, setIdx] = useState(0);
-  // 라이브러리에서 바꾼 이름(library.json title 오버라이드)을 그대로 표시
-  const [renames, setRenames] = useState<Record<string, string>>({});
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
-  useEffect(() => {
-    window.paperAPI
-      .loadLibrary()
-      .then((lib) => {
-        const m: Record<string, string> = {};
-        for (const [id, meta] of Object.entries(lib.docs ?? {})) if (meta.title) m[id] = meta.title;
-        setRenames(m);
-      })
-      .catch(() => {});
-  }, []);
-
-  const displayTitle = (d: DocSummary) => renames[d.doc_id] ?? d.title ?? d.doc_id;
+  const displayTitle = (d: DocSummary) => d.title ?? d.doc_id;
 
   const items = useMemo(() => {
     const sorted = [...docs]
@@ -38,9 +25,9 @@ export function QuickSwitcher({ docs, currentId, onOpen, onClose }: Props) {
     const needle = q.trim().toLowerCase();
     if (!needle) return sorted;
     return sorted.filter((d) =>
-      `${renames[d.doc_id] ?? ""} ${d.title ?? ""} ${d.authors ?? ""} ${d.doc_id}`.toLowerCase().includes(needle),
+      `${d.title ?? ""} ${d.authors ?? ""} ${d.doc_id}`.toLowerCase().includes(needle),
     );
-  }, [docs, currentId, q, renames]);
+  }, [docs, currentId, q]);
 
   useEffect(() => setIdx(0), [q]);
   useEffect(() => inputRef.current?.focus(), []);

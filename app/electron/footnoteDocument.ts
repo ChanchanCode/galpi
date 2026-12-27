@@ -2,10 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { PaperDocument } from "../src/types";
 import { parsePageText } from "../src/translate/textLayer";
+import { withDocMeta } from "./docMeta";
 import { recoverFootnoteSource } from "../src/render/footnoteSource";
 
 export async function loadFootnoteDocument(docDir: string): Promise<PaperDocument> {
-  const doc: PaperDocument = JSON.parse(await fs.readFile(path.join(docDir, "document.json"), "utf8"));
+  const doc: PaperDocument = withDocMeta(JSON.parse(await fs.readFile(path.join(docDir, "document.json"), "utf8")), docDir);
   const sources = await Promise.all(doc.pages.map(async (page) => {
     if (!page.text) return null;
     const file = path.resolve(docDir, page.text);

@@ -20,6 +20,7 @@ import {
   poolStats,
   pollQuota,
   prewarm,
+  setTranslateSpares,
   quotaSnapshot,
   quotaView,
 } from "./agyBackend";
@@ -41,6 +42,7 @@ import { forgetRestAuto, listModels, onKeyChanged, restAutoPick } from "./restAu
 import * as breaker from "./breaker";
 import { allBias, estimate, EST_RULES_VERSION, observe, observeOut, type BlockKind } from "./estimate";
 import { costOf } from "./pricing";
+import { probeInBackground } from "./agyProbe";
 import { promptFor } from "./prompts";
 import { JobQueue, PRIORITY_INTERACTIVE } from "./queue";
 import { RestBackend } from "./restBackend";
@@ -105,6 +107,7 @@ interface Resolved {
 
 async function agyRoute(kind: ModelKind, explicit: string | undefined, opts: AgyBackendOpts = {}): Promise<Resolved> {
   const { model, auto } = await resolveAgyModel(kind, explicit);
+  if (auto && !opts.explicit) probeInBackground();
   return { backend: new AgyBackend(model, opts), provider: "gemini-agy", model, auto };
 }
 
@@ -390,6 +393,11 @@ export async function runAIJob(
         try: tryNo + 1,
       });
     }
+}
+
+/** 배치 번역 동안 agy 프로세스를 동시 작업 수만큼 미리 띄워 둔다 — 턴마다 기동 6초를 기다리지 않게. */
+export function prepareWorkers(n: number): void {
+  setTranslateSpares(n);
 }
 
 export function cancelJob(jobId: string): boolean {

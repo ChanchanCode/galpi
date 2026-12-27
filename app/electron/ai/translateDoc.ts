@@ -13,7 +13,7 @@ import { PRIORITY_BATCH } from "./queue";
 import { parseBlocksJson, prepare, resolve, type AnchorMode } from "./segment";
 import { cacheFor, type CacheContext, type CacheEntry } from "./translationCache";
 import type { TokenUsage } from "./types";
-import { runAIJob, cancelJobPrefix, currentRoute, resolvedBackendId, type AIJobResult } from "./service";
+import { runAIJob, cancelJobPrefix, currentRoute, prepareWorkers, resolvedBackendId, type AIJobResult } from "./service";
 import type { BlockKind } from "./estimate";
 import { estimate } from "./estimate";
 import { currentProcessing } from "../processing";
@@ -62,6 +62,13 @@ export interface TranslatedBlock {
 
 const DEFAULT_MAX_CHARS = 3200;
 const DEFAULT_MAX_BLOCKS = 12;
+
+// 응답은 왔는데 일부 문단이 빠지거나 JSON 이 깨지는 일이 흔하다(실측: 논문마다 2~49개). 예전에는 그대로 끝내서
+// 사용자가 PDF 창을 열어야 채워졌다 → 빠진 것만 더 작은 묶음으로 바로 다시 요청한다.
+const RETRY_ROUNDS = [
+  { chars: 1600, blocks: 4 },
+  { chars: 1, blocks: 1 }, // 하나씩
+];
 
 // 이 종류의 오류가 나면 남은 배치를 계속 던져 봐야 전부 즉시 실패한다.
 const FATAL = new Set(["rate_limit", "breaker", "auth", "config", "canceled"]);
@@ -241,12 +248,13 @@ export async function translateDocument(opts: TranslateDocOpts): Promise<Transla
       }
     }
 
-    const batches = makeBatches(pending, opts.maxCharsPerBatch ?? DEFAULT_MAX_CHARS, opts.maxBlocksPerBatch ?? DEFAULT_MAX_BLOCKS);
+    let batches = makeBatches(pending, opts.maxCharsPerBatch ?? DEFAULT_MAX_CHARS, opts.maxBlocksPerBatch ?? DEFAULT_MAX_BLOCKS);
+    let totalBatches = batches.length;
     // 견적은 planTranslation(사전 게이트)과 **같은 함수**를 쓴다 — 갈라지면 게이트가 거짓말을 한다.
     const est = estimateBatches(pending, batches.length, prompt.system, await resolvedBackendId(), feature);
 
     const emit = (st: TranslateProgress["state"], bDone: number) => {
-      const p = progressOf(docId, st, blocks.length, cached, done, failed, usageTotal, est, { done: bDone, total: batches.length }, err);
+      const p = progressOf(docId, st, blocks.length, cached, done, failed, usageTotal, est, { done: bDone, total: totalBatches }, err);
       send("translate:progress", p);
       notify(opts, p);
     };
@@ -255,7 +263,10 @@ export async function translateDocument(opts: TranslateDocOpts): Promise<Transla
     let completed = 0;
     let halted = false;
     let concurrency = (await currentProcessing(await readSettings())).translationConcurrency;
-    await runBatches(batches, () => concurrency, async (batch, i) => {
+    let missing: TrBlock[] = [];
+    let offset = 0; // 라운드가 바뀌어도 jobId 가 겹치지 않게
+    const work = async (batch: TrBlock[], n: number) => {
+      const i = offset + n;
       if (state.canceled || halted) return;
       try {
         const preps = new Map(batch.map((b) => [b.id, prepare(b.text)]));
@@ -275,7 +286,7 @@ export async function translateDocument(opts: TranslateDocOpts): Promise<Transla
         );
 
         if (res.error) {
-          failed += batch.length;
+          missing.push(...batch);
           if (!halted) err = { kind: res.error.kind, message: res.error.message };
           if (FATAL.has(res.error.kind) && !halted) {
             halted = true;
@@ -289,7 +300,7 @@ export async function translateDocument(opts: TranslateDocOpts): Promise<Transla
         try {
           parsed = parseBlocksJson(res.text ?? "");
         } catch (e) {
-          failed += batch.length;
+          missing.push(...batch);
           if (!halted) err = { kind: "parse", message: `응답을 JSON 으로 못 읽었습니다: ${String(e)}` };
           return;
         }
@@ -300,12 +311,12 @@ export async function translateDocument(opts: TranslateDocOpts): Promise<Transla
         for (const b of batch) {
           const got = parsed.find((x) => x.id === b.id);
           if (!got) {
-            failed += 1;
+            missing.push(b);
             continue;
           }
           const r = resolve(preps.get(b.id)!, got, b.id, anchorMode);
           if (!r.ko.trim()) {
-            failed += 1;
+            missing.push(b);
             continue;
           }
           const entry: CacheEntry = {
@@ -333,20 +344,35 @@ export async function translateDocument(opts: TranslateDocOpts): Promise<Transla
         concurrency = (await currentProcessing(await readSettings())).translationConcurrency;
         emit("running", completed);
       }
-    }, () => state.canceled || halted);
+    };
+    const stopped = () => state.canceled || halted;
+    for (let round = 0; batches.length; round++) {
+      prepareWorkers(Math.min(concurrency, batches.length));
+      await runBatches(batches, () => concurrency, work, stopped);
+      const next = RETRY_ROUNDS[round];
+      if (stopped() || !missing.length || !next) break;
+      offset += batches.length;
+      batches = makeBatches(missing, next.chars, next.blocks);
+      totalBatches += batches.length;
+      missing = [];
+      err = undefined;
+    }
+    // 중단된 뒤 시작도 못 한 배치는 실패로 세지 않는다 — 화면의 남은 수는 total − cached − done 으로 본다.
+    failed = missing.length;
 
     await cache.flush();
     if (failed && !err) err = { kind: "parse", message: `${failed}개 문단의 번역이 누락됐습니다.` };
     const final: TranslateProgress["state"] = state.canceled ? "canceled" : halted || failed ? "error" : "done";
     const p = progressOf(docId, final, blocks.length, cached, done, failed, usageTotal, est, {
       done: completed,
-      total: batches.length,
+      total: totalBatches,
     }, err);
     send("translate:progress", p);
     notify(opts, p);
     return p;
   } finally {
     cancelJobPrefix(`trdoc_${docId}_`);
+    prepareWorkers(1);
     active.delete(docId);
     finish();
   }

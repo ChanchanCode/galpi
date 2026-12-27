@@ -14,7 +14,7 @@ interface Folder {
 }
 interface LibMeta {
   folders: Folder[];
-  docs: Record<string, { folder?: string | null; title?: string }>;
+  docs: Record<string, { folder?: string | null }>;
 }
 
 function newId(): string {
@@ -35,26 +35,38 @@ function relTime(iso: string | null): string | null {
 
 interface Props {
   docs: DocSummary[];
+  current: string | null; // 보고 있는 폴더(null=홈) — App 이 들고 있어 리더에서 돌아와도 유지된다
+  setCurrent: (id: string | null) => void;
+  rev: number; // 바뀌면 library.json 을 다시 읽는다
   onOpen: (docId: string) => void;
   onToggleFinished: (d: DocSummary) => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
 }
 
-export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSettings }: Props) {
+export function Library({ docs, current: wanted, setCurrent, rev, onOpen, onToggleFinished, onRefresh, onOpenSettings }: Props) {
   const [lib, setLib] = useState<LibMeta>({ folders: [], docs: {} });
-  const [current, setCurrent] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  // 지워진 폴더를 가리키고 있으면 홈으로 본다.
+  const current = loaded && !lib.folders.some((f) => f.id === wanted) ? null : wanted;
   const [selMode, setSelMode] = useState(false);
   const [sel, setSel] = useState<Set<string>>(new Set());
-  const [prompt, setPrompt] = useState<{ kind: "newFolder" | "renameFolder" | "renameDoc"; id?: string; value: string } | null>(null);
+  const [prompt, setPrompt] = useState<{ kind: "newFolder" | "renameFolder"; id?: string; value: string } | null>(null);
+  const [editing, setEditing] = useState<DocSummary | null>(null); // 제목·저자·연도 편집
   const [moveTarget, setMoveTarget] = useState<Set<string> | null>(null); // 폴더 선택 모달로 이동할 대상 키
   const [menu, setMenu] = useState<{ x: number; y: number; keys: Set<string> } | null>(null); // 우클릭 메뉴
   const [dragOver, setDragOver] = useState<string | null>(null); // 드롭 강조 대상(폴더 id / "home" / "back")
   const dragKeys = useRef<Set<string> | null>(null); // 현재 드래그 중인 항목 키들
 
   useEffect(() => {
-    window.paperAPI.loadLibrary().then(setLib);
-  }, []);
+    let alive = true;
+    void window.paperAPI.loadLibrary().then((l) => {
+      if (!alive) return;
+      setLib(l);
+      setLoaded(true);
+    });
+    return () => { alive = false; };
+  }, [rev]);
 
   // 추가 시 자동 처리(번역 → PDF → 요약) 진행 — 카드 하단 배지로 보인다.
   const [auto, setAuto] = useState<Record<string, AutoJobStatus>>({});
@@ -77,7 +89,7 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
   };
 
   const docFolder = (id: string) => lib.docs[id]?.folder ?? null;
-  const docTitle = (d: DocSummary) => lib.docs[d.doc_id]?.title ?? d.title ?? d.doc_id;
+  const docTitle = (d: DocSummary) => d.title ?? d.doc_id;
   const folderById = (id: string | null) => lib.folders.find((f) => f.id === id) ?? null;
 
   const subfolders = lib.folders.filter((f) => f.parentId === current).sort((a, b) => a.name.localeCompare(b.name));
@@ -114,15 +126,12 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
     setSel(new Set());
   };
   const selDocIds = [...sel].filter((k) => k.startsWith("d:")).map((k) => k.slice(2));
-  const selFolderIds = [...sel].filter((k) => k.startsWith("f:")).map((k) => k.slice(2));
 
   // ── 액션 ────────────────────────────────────────────────────────
   const createFolder = (name: string) =>
     persist({ ...lib, folders: [...lib.folders, { id: newId(), name: name.trim() || "새 폴더", parentId: current }] });
   const renameFolder = (id: string, name: string) =>
     persist({ ...lib, folders: lib.folders.map((f) => (f.id === id ? { ...f, name: name.trim() || f.name } : f)) });
-  const renameDoc = (id: string, name: string) =>
-    persist({ ...lib, docs: { ...lib.docs, [id]: { ...lib.docs[id], title: name.trim() || undefined } } });
 
   const keysToIds = (keys: Set<string>) => ({
     docIds: [...keys].filter((k) => k.startsWith("d:")).map((k) => k.slice(2)),
@@ -200,7 +209,7 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
     } else if (only?.startsWith("d:")) {
       const id = only.slice(2);
       const d = docs.find((x) => x.doc_id === id);
-      if (d) setPrompt({ kind: "renameDoc", id, value: docTitle(d) });
+      if (d) setEditing(d);
     }
   };
 
@@ -253,7 +262,6 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
     if (!prompt) return;
     if (prompt.kind === "newFolder") createFolder(value);
     else if (prompt.kind === "renameFolder" && prompt.id) renameFolder(prompt.id, value);
-    else if (prompt.kind === "renameDoc" && prompt.id) renameDoc(prompt.id, value);
     setPrompt(null);
     if (prompt.kind !== "newFolder") exitSel();
   };
@@ -263,7 +271,7 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
     else action();
   };
 
-  const empty = subfolders.length === 0 && folderDocs.length === 0;
+  const empty = loaded && subfolders.length === 0 && folderDocs.length === 0;
 
   return (
     <div className="library-root">
@@ -327,12 +335,9 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
             {sel.size === 1 && (
               <button
                 className="text-btn"
-                onClick={() => {
-                  if (selFolderIds[0]) setPrompt({ kind: "renameFolder", id: selFolderIds[0], value: folderById(selFolderIds[0])?.name ?? "" });
-                  else if (selDocIds[0]) setPrompt({ kind: "renameDoc", id: selDocIds[0], value: docTitle(docs.find((d) => d.doc_id === selDocIds[0])!) });
-                }}
+                onClick={() => startRename(sel)}
               >
-                이름 변경
+                {selDocIds[0] ? "논문 정보" : "이름 변경"}
               </button>
             )}
             <button className="text-btn danger" onClick={() => deleteKeys(new Set(sel))}>삭제</button>
@@ -346,6 +351,7 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
           return (
             <button
               key={f.id}
+              data-folder-id={f.id}
               className={`folder-card ${selMode && sel.has(key) ? "selected" : ""} ${dragOver === f.id ? "drop-over" : ""}`}
               onClick={() => onCardClick(key, () => setCurrent(f.id))}
               onContextMenu={(e) => openMenu(e, key)}
@@ -426,6 +432,12 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
           onCancel={() => setPrompt(null)}
         />
       )}
+      {editing && (
+        <DocMetaModal
+          doc={editing}
+          onClose={(saved) => { setEditing(null); if (saved) { exitSel(); onRefresh(); } }}
+        />
+      )}
       {moveTarget && (
         <FolderPickerModal
           folders={lib.folders}
@@ -441,7 +453,7 @@ export function Library({ docs, onOpen, onToggleFinished, onRefresh, onOpenSetti
           <div className="ctx-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
             <button className="ctx-item" onClick={() => { setMoveTarget(menu.keys); setMenu(null); }}>이동…</button>
             {menu.keys.size === 1 && (
-              <button className="ctx-item" onClick={() => { startRename(menu.keys); setMenu(null); }}>이름 변경</button>
+              <button className="ctx-item" onClick={() => { startRename(menu.keys); setMenu(null); }}>{keysToIds(menu.keys).docIds.length ? "논문 정보" : "이름 변경"}</button>
             )}
             {keysToIds(menu.keys).docIds.length > 0 && (
               <button className="ctx-item" onClick={() => { const k = menu.keys; setMenu(null); void reextractKeys(k); }}>다시 추출</button>
@@ -490,6 +502,52 @@ function TextPromptModal({ title, initial, onSubmit, onCancel }: { title: string
         <div className="mini-actions">
           <button className="text-btn" onClick={onCancel}>취소</button>
           <button className="text-btn primary" onClick={() => onSubmit(v)}>확인</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── 논문 정보 모달 ────────────────────────────────────────────────
+// 저장한 값은 카드·리더·PDF 파일명·채팅에 모두 쓰인다. 비우면 자동 인식 값으로 돌아간다.
+function DocMetaModal({ doc, onClose }: { doc: DocSummary; onClose: (saved: boolean) => void }) {
+  const [v, setV] = useState({ title: doc.title ?? "", authors: doc.authors ?? "", year: doc.year ? String(doc.year) : "" });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const set = (k: keyof typeof v) => (e: React.ChangeEvent<HTMLInputElement>) => setV((p) => ({ ...p, [k]: e.target.value }));
+  const yearOk = !v.year.trim() || /^(18|19|20)\d{2}$/.test(v.year.trim());
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setErr("");
+    try { await fn(); } catch (e) { setErr(String((e as Error)?.message ?? e)); }
+    setBusy(false);
+  };
+  const save = () => run(async () => {
+    const r = await window.paperAPI.setDocMeta(doc.doc_id, { title: v.title, authors: v.authors, year: v.year });
+    if (r.error) throw new Error(r.error);
+    onClose(true);
+  });
+  const detect = () => run(async () => {
+    const r = await window.paperAPI.detectDocMeta(doc.doc_id);
+    if (r.error) throw new Error(r.error);
+    setV((p) => ({ title: r.title || p.title, authors: r.authors || p.authors, year: r.year ? String(r.year) : p.year }));
+  });
+  const onKey = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape") onClose(false);
+    if (e.key === "Enter" && !e.nativeEvent.isComposing && e.target instanceof HTMLInputElement && yearOk && !busy) void save();
+  };
+  return (
+    <div className="modal-backdrop" onMouseDown={() => onClose(false)}>
+      <div className="mini-modal doc-meta" onMouseDown={(e) => e.stopPropagation()} onKeyDown={onKey}>
+        <strong>논문 정보</strong>
+        <label>제목<input autoFocus value={v.title} onChange={set("title")} /></label>
+        <label>저자<input value={v.authors} onChange={set("authors")} placeholder="이름, 이름, 이름" /></label>
+        <label>연도<input value={v.year} onChange={set("year")} inputMode="numeric" maxLength={4} aria-invalid={!yearOk} /></label>
+        {err && <span className="foot-error">{err}</span>}
+        <div className="mini-actions">
+          <button className="text-btn" style={{ marginRight: "auto" }} disabled={busy} onClick={() => void detect()}>자동 인식</button>
+          <button className="text-btn" onClick={() => onClose(false)}>취소</button>
+          <button className="text-btn primary" disabled={busy || !yearOk} onClick={() => void save()}>저장</button>
         </div>
       </div>
     </div>

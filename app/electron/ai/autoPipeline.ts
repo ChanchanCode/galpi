@@ -148,17 +148,56 @@ export function autoOnQueued(docId: string): void {
       if (!a.translate && !a.summary && !a.pdf) return;
       if (current === docId || queue.includes(docId)) return;
       setJob(docId, { stage: "extracting" });
+      if (a.translate || a.pdf) void translateWhileExtracting(docId).catch((err) => console.warn("[auto] 추출 중 번역 실패:", err));
     })
     .catch(() => {});
+}
+
+// 추출이 다 끝나길 기다리지 않고, 나온 쪽부터 번역해 둔다 — 추출이 끝날 때쯤이면 앞쪽 번역도 끝나 있다.
+// 결과는 번역 캐시에 쌓이고, 추출 뒤의 본 번역은 빠진 것만 채운다.
+const STREAM_POLL_MS = 2000;
+const streamCanceled = new Set<string>(); // 추출 중에 사용자가 번역을 멈춘 문서
+async function translateWhileExtracting(docId: string): Promise<void> {
+  const dir = docDirOf(docId);
+  if (!dir) return;
+  let seen = 0;
+  while (expecting.has(docId)) {
+    await new Promise((r) => setTimeout(r, STREAM_POLL_MS));
+    if (!expecting.has(docId)) return;
+    let st: { state?: string; pages_done?: number } = {};
+    try {
+      st = JSON.parse(await fs.readFile(path.join(dir, "status.json"), "utf8"));
+    } catch {
+      continue; // 아직 시작 전
+    }
+    const done = st.state === "extracting" ? st.pages_done ?? 0 : 0;
+    if (done <= seen) continue;
+    seen = done;
+    const doc = (await loadDocumentCached(dir))?.doc;
+    if (!doc) continue;
+    // 마지막 쪽의 문단·각주는 다음 쪽과 이어질 수 있다 → 원문이 바뀌어 헛번역이 되므로 남겨 둔다.
+    const limit = doc.pages[done - 1]?.index ?? done;
+    const blocks = autoTrBlocks(doc).filter((b) => b.page < limit);
+    if (!blocks.length) continue;
+    while (isTranslating(docId)) await waitForDocTranslation(docId);
+    if (!expecting.has(docId)) return;
+    const p = await translateDocument({ docId, docTitle: doc.title ?? docId, blocks });
+    if (p.state === "canceled") {
+      if (expecting.has(docId)) streamCanceled.add(docId);
+      return;
+    }
+    if (p.error && STOP_KINDS.has(p.error.kind)) return; // 한도·인증 — 추출 뒤 본 번역이 다시 시도하고 이유를 보여 준다
+  }
 }
 
 /** 추출 자식 프로세스 종료(새 추출만). */
 export function autoOnExit(docId: string, code: number | null): void {
   if (!expecting.delete(docId)) return;
+  const stopped = streamCanceled.delete(docId);
   void (async () => {
     const state = await readStatusState(docId);
     const a = await getAuto();
-    if (code !== 0 || state !== "done" || (!a.translate && !a.summary && !a.pdf)) {
+    if (stopped || code !== 0 || state !== "done" || (!a.translate && !a.summary && !a.pdf)) {
       // 추출 실패는 라이브러리 카드가 이미 status.json 으로 보여 준다 — 여기서 오류 점을 겹쳐 띄우지 않는다.
       dropJob(docId);
       return;
@@ -170,6 +209,7 @@ export function autoOnExit(docId: string, code: number | null): void {
 /** 문서 삭제 — 대기열에서 빼고, 처리 중이면 번역을 끊는다(요약은 저장 직전 document.json 확인으로 막힌다). */
 export function autoOnDeleted(docId: string): void {
   expecting.delete(docId);
+  streamCanceled.delete(docId);
   const i = queue.indexOf(docId);
   if (i >= 0) queue.splice(i, 1);
   if (current === docId) {
@@ -252,11 +292,11 @@ async function processDoc(docId: string): Promise<void> {
       if (p.error && STOP_KINDS.has(p.error.kind)) return setJob(docId, { stage: "error", error: p.error.message, done: p.cached + p.done, total: p.total });
       // Automatic PDFs need the same completeness gate as manual export, including notes.
       if (a.pdf) {
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let attempt = 0; attempt < 2; attempt++) {
           const entries = await cachedTranslations(docId, blocks);
           const missing = blocks.filter((b) => !b.tableNote && !translatedText(b, entries[b.id]));
           if (!missing.length) { trFailed = undefined; break; }
-          if (attempt === 2) return setJob(docId, { stage: "error", error: `${missing.length}개 본문·각주 항목의 번역이 남아 있어 PDF 저장을 중단했습니다.` });
+          if (attempt === 1) return setJob(docId, { stage: "error", error: `${missing.length}개 본문·각주 항목의 번역이 남아 있어 PDF 저장을 중단했습니다.` });
           p = await run(missing, missing.some((b) => !!entries[b.id]));
           if (aborted.has(docId)) return;
           if (p.state === "canceled") return dropJob(docId);

@@ -27,6 +27,7 @@ export type DocSummary = {
   title: string | null;
   authors: string | null;
   journal: string | null;
+  year?: number | null;
   page_count: number;
   state: "extracting" | "done" | "error";
   pages_done: number;
@@ -142,9 +143,15 @@ const api = {
   saveState: (docId: string, state: unknown): Promise<boolean> =>
     ipcRenderer.invoke("state:save", docId, state),
   // 라이브러리 정리(폴더/배정/이름) 메타 + 문서 삭제
-  loadLibrary: (): Promise<{ folders: { id: string; name: string; parentId: string | null }[]; docs: Record<string, { folder?: string | null; title?: string }> }> =>
+  loadLibrary: (): Promise<{ folders: { id: string; name: string; parentId: string | null }[]; docs: Record<string, { folder?: string | null }> }> =>
     ipcRenderer.invoke("library:load"),
   saveLibrary: (lib: unknown): Promise<boolean> => ipcRenderer.invoke("library:save", lib),
+  assignFolder: (docIds: string[], folder: string): Promise<boolean> => ipcRenderer.invoke("library:assign", docIds, folder),
+  // 제목·저자·연도 직접 입력(빈 값 = 자동 인식 값으로) / 원본 PDF 에서 다시 인식(저장은 안 함)
+  setDocMeta: (docId: string, meta: { title: string; authors: string; year: string }): Promise<{ ok?: boolean; error?: string }> =>
+    ipcRenderer.invoke("docs:setMeta", docId, meta),
+  detectDocMeta: (docId: string): Promise<{ title?: string | null; authors?: string | null; year?: number | null; error?: string }> =>
+    ipcRenderer.invoke("docs:detectMeta", docId),
   deleteDoc: (docId: string): Promise<{ ok?: boolean; error?: string }> =>
     ipcRenderer.invoke("docs:delete", docId),
   loadSettings: (): Promise<unknown> => ipcRenderer.invoke("settings:load"),

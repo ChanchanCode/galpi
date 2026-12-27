@@ -7,6 +7,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { Block, PaperDocument } from "../../src/types";
 import { buildFootnotes } from "../../src/render/footnotes";
+import { withDocMeta } from "../docMeta";
 import { loadFootnoteDocument } from "../footnoteDocument";
 import { buildFrontMatter, isSpacedLabel } from "../../src/render/frontmatter";
 import { buildPageMerges, type PageMerge } from "../../src/render/pagemerge";
@@ -281,7 +282,8 @@ export async function loadDocumentCached(docDir: string): Promise<{ doc: PaperDo
   try {
     const st = await fs.stat(file);
     const hit = docCache.get(file);
-    if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+    // 서지정보는 meta.json 에 따로 있다 — 본문이 그대로여도 고친 제목·저자가 바로 반영되게 매번 덧씌운다.
+    if (hit && hit.mtimeMs === st.mtimeMs) return { mtimeMs: hit.mtimeMs, doc: withDocMeta(hit.doc, docDir) };
     const doc = await loadFootnoteDocument(docDir);
     if (!doc || !Array.isArray(doc.blocks)) return null;
     const entry = { mtimeMs: st.mtimeMs, doc };

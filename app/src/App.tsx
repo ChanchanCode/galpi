@@ -99,6 +99,11 @@ export function App() {
   const [chatOpen, setChatOpen] = useState(false);
   const trBtnRef = useRef<HTMLButtonElement>(null);
   const openDocId = useRef<string | null>(null);
+  // 라이브러리에서 보고 있는 폴더(null=홈). 리더를 다녀와도 남게 App 이 들고 있다.
+  const [libFolder, setLibFolder] = useState<string | null>(null);
+  const libFolderRef = useRef(libFolder);
+  libFolderRef.current = libFolder;
+  const [libRev, setLibRev] = useState(0); // library.json 을 App 이 고쳤다 → Library 가 다시 읽는다
   // 방향키 페이지 이동: 목표 위치를 누적해 lerp (연타해도 위치가 더해짐, 감속 없음)
   const scrollTarget = useRef<number | null>(null);
   const scrollAnimating = useRef(false);
@@ -186,8 +191,11 @@ export function App() {
   useEffect(() => {
     if (!tr.on) return setTrPop(false);
     if (tr.running) return setTrPop(true);
-    if (tr.plan && tr.plan.cached === 0 && tr.plan.pending > 0) setTrPop(true);
-  }, [tr.on, tr.running, tr.plan]);
+    if (!tr.plan) return;
+    if (tr.plan.pending === 0) return setTrPop(false);
+    // 하나도 번역이 없거나, 한도·오류로 남은 문단이 있으면 띄운다 — 이유를 보고 바로 이어서 돌릴 수 있게.
+    if (tr.plan.cached === 0 || tr.progress?.state === "error") setTrPop(true);
+  }, [tr.on, tr.running, tr.plan, tr.progress?.state]);
 
   // 보기 A 도 팬/줌 캔버스를 쓴다(보기 B 와 같은 훅). 글자 위 드래그는 선택으로 남긴다.
   // 무대 실제 폭(본문 폭 + 간격 + 번역 컬럼). 번역 컬럼을 넓히면 캔버스보다 넓어지고,
@@ -309,7 +317,7 @@ export function App() {
       if (isEditableTarget(e.target)) return;
       if (matchCombo(e, openPdfCombo)) {
         e.preventDefault();
-        void window.paperAPI.pickPdfs().then(extractPaths);
+        void window.paperAPI.pickPdfs().then((p) => extractPaths(p, libFolderRef.current));
       }
     };
     document.addEventListener("keydown", onKey);
@@ -407,6 +415,8 @@ export function App() {
     const d = (await window.paperAPI.loadDoc(docId)) as PaperDocument;
     openDocId.current = docId;
     setDoc(d);
+    // ← 는 그 문서가 든 폴더로 돌아간다(⌘P 로 다른 폴더 문서를 열었을 때도).
+    void window.paperAPI.loadLibrary().then((lib) => setLibFolder(lib.docs[docId]?.folder ?? null)).catch(() => {});
     // 최근 읽음 기록 (state.json 은 와처 밖이라 수동 갱신)
     await window.paperAPI.updateReading(docId, { last_read_at: new Date().toISOString() });
     refreshDocs();
@@ -423,14 +433,23 @@ export function App() {
   }
 
   // PDF 경로들 추출 시작 — 드래그-드롭과 ⌘O 파일 선택이 공용.
-  async function extractPaths(paths: string[]) {
+  // folder = 놓은 폴더. 이미 있는 문서를 폴더에 다시 놓으면 그 폴더로 옮긴다(홈에 놓으면 그대로 둔다).
+  async function extractPaths(paths: string[], folder: string | null) {
     if (!paths.length) return;
     let ok = 0;
     let firstErr: string | null = null;
+    const added: string[] = [];
     for (const p of paths) {
       const res = await window.paperAPI.extractPdf(p);
       if (res.error) firstErr ??= res.error;
-      else ok++;
+      else {
+        ok++;
+        if (res.docId) added.push(res.docId);
+      }
+    }
+    if (folder && added.length) {
+      await window.paperAPI.assignFolder(added, folder);
+      setLibRev((n) => n + 1);
     }
     if (firstErr) showToast(firstErr);
     else if (ok === 1) showToast("추출 시작 — 곧 라이브러리에 나타납니다.");
@@ -493,7 +512,9 @@ export function App() {
       setDragging(false);
       const files = Array.from(e.dataTransfer?.files ?? []).filter((f) => /\.pdf$/i.test(f.name));
       if (!files.length) return showToast("PDF 파일만 추출할 수 있습니다.");
-      await extractPaths(files.map((f) => window.paperAPI.pathForFile(f)));
+      // 폴더 카드 위에 놓았으면 그 폴더, 아니면 지금 보고 있는 폴더.
+      const card = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-folder-id]") : null;
+      await extractPaths(files.map((f) => window.paperAPI.pathForFile(f)), card?.dataset.folderId ?? libFolderRef.current);
     };
     window.addEventListener("dragenter", onEnter);
     window.addEventListener("dragover", onOver);
@@ -757,6 +778,9 @@ export function App() {
       ) : (
         <Library
           docs={docs}
+          current={libFolder}
+          setCurrent={setLibFolder}
+          rev={libRev}
           onOpen={open}
           onToggleFinished={toggleFinished}
           onRefresh={refreshDocs}

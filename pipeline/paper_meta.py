@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from pathlib import Path
 
 import fitz
@@ -31,137 +32,156 @@ def _usable_title(title: str | None) -> str | None:
         return None
     if _JUNK_TITLE.search(title):
         return None
+    # 원고 번호·조판 코드('OP-REVF220050', 'JFQ_2300060 2547..2581') — 온전한 단어가 2개도 없다
+    if re.search(r"\d", title) and len(re.findall(r"(?<![\w-])[^\W\d_]{3,}(?![\w-])", title)) < 2:
+        return None
     if not re.search(r"[A-Za-zÀ-ÿ가-힣]{3}", title):  # 글자 없는 번호/기호뿐
         return None
     return title
 
 
-def _plausible_authors(s: str | None) -> bool:
-    """사람 이름다운가 — 대문자 시작 토큰 2개 이상('ack', 'petersen' 류 계정명 거부)."""
-    return bool(s) and len(re.findall(r"\b[A-ZÀ-Þ][A-Za-zÀ-ÿ’'.-]+", s)) >= 2
+_MARKS = r"[∗*†‡§¶#]"
 
 
-def _title_from_page1(doc: fitz.Document) -> str | None:
-    """1페이지에서 가장 큰 글꼴 줄(들)을 제목으로 — 메타데이터가 없거나 쓰레기일 때 폴백.
+def _tidy(s: str) -> str:
+    """유니코드 정리 — 'ANT ´ON' 처럼 떨어져 나온 악센트를 글자에 붙인다."""
+    s = html.unescape(s)
+    s = re.sub(r"\s?´\s?([A-Za-z])", lambda m: m.group(1) + "\u0301", s)
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", s)).strip()
 
-    저널 배너/로고 오탐 방지: 후보는 단어 2개 이상 + 12자 이상 + 페이지 상단 60%.
-    본문과 크기 차이가 없으면(스캔 페이지·플랫 조판) 포기하고 None.
-    """
-    if not doc.page_count:
-        return None
-    page = doc[0]
-    page_h = page.rect.height or 1
-    lines: list[tuple[float, float, str]] = []  # (y, size, text)
+
+def _page_rows(page: fitz.Page) -> list[tuple[float, float, str]]:
+    """페이지를 (y, 글자 크기, 글) 행으로. 같은 높이의 조각은 한 행으로 잇고, 칸이 벌어져 있으면 쉼표를 넣는다."""
+    lines = []
     for blk in page.get_text("dict")["blocks"]:
-        if blk.get("type") != 0:
-            continue
-        for ln in blk["lines"]:
-            text = re.sub(r"\s+", " ", "".join(s["text"] for s in ln["spans"])).strip()
-            if not text:
-                continue
-            size = max(s["size"] for s in ln["spans"])
-            lines.append((ln["bbox"][1], size, text))
-    if not lines:
-        return None
-    lines.sort(key=lambda t: t[0])
+        for ln in blk.get("lines", []):
+            text = "".join(s["text"] for s in ln["spans"]).strip()
+            if text and abs(ln["dir"][1]) < 0.1:  # 세로 워터마크 제외
+                lines.append((ln["bbox"], max(s["size"] for s in ln["spans"]), text))
+    lines.sort(key=lambda t: (round(t[0][1]), t[0][0]))
+    rows: list[list] = []  # [y, size, text, x1]
+    for (x0, y0, x1, _), size, text in lines:
+        if rows and abs(rows[-1][0] - y0) < 2.5 and x0 >= rows[-1][3] - 1:
+            r = rows[-1]
+            r[2] += ("," if x0 - r[3] > size * 1.5 else "") + " " + text
+            r[1], r[3] = max(r[1], size), x1
+        else:
+            rows.append([y0, size, text, x1])
+    return [(y, size, _tidy(t)) for y, size, t, _ in rows]
 
-    cand = [
-        (y, size, t)
-        for y, size, t in lines
-        if len(t) >= 12 and len(t.split()) >= 2 and y < page_h * 0.6
-        and re.search(r"[A-Za-zÀ-ÿ가-힣]", t)
-    ]
+
+_BANNER = re.compile(r"working paper|discussion paper|paper series|technical report", re.I)
+
+
+def _title_rows(rows: list[tuple[float, float, str]], page_h: float) -> tuple[int, int] | None:
+    """1페이지 제목의 행 범위 [시작, 끝). 가장 큰 글꼴의 줄(들). 못 찾으면 None.
+
+    저널 배너/로고 오탐 방지: 후보는 단어 2개 이상 + 8자 이상 + 페이지 상단 60%.
+    크기 차이가 없는 표지(NBER 등)는 '… WORKING PAPER SERIES' 바로 다음 묶음을 제목으로 본다.
+    """
+    cand = [i for i, (y, _, t) in enumerate(rows)
+            if len(t) >= 8 and len(t.split()) >= 2 and y < page_h * 0.6
+            and re.search(r"[A-Za-zÀ-ÿ가-힣]", t) and not _BANNER.search(t)]
     if not cand:
         return None
-    max_size = max(size for _, size, _ in cand)
-    sizes = sorted(size for _, size, _ in lines)
-    median = sizes[len(sizes) // 2]
-    if max_size < median * 1.15:  # 본문과 구분 안 됨 → 오탐 위험, 포기
-        return None
-
-    # 첫 최대 크기 후보를 시드로, 바로 이어지는 비슷한 크기 줄을 제목 연속으로 합침
-    cand_set = {(y, size, t) for y, size, t in cand}
-    seed_idx = next(
-        i for i, line in enumerate(lines)
-        if line in cand_set and line[1] >= max_size - 0.3
-    )
-    seed_y, seed_size, _ = lines[seed_idx]
-    parts: list[str] = []
-    prev_y = seed_y
-    for y, size, t in lines[seed_idx:]:
-        if size < seed_size - 0.7 or y - prev_y > seed_size * 3 or len(parts) >= 4:
-            break
-        parts.append(t)
-        prev_y = y
-    title = re.sub(r"\s+", " ", " ".join(parts)).strip()
-    return title if len(title) >= 12 and len(title) <= 300 else None
+    sizes = sorted(size for _, size, _ in rows)
+    top = max(rows[i][1] for i in cand)
+    if top >= sizes[len(sizes) // 2] * 1.15:
+        start = next(i for i in cand if rows[i][1] >= top - 0.3)
+        gap = 3.0
+    else:
+        banner = next((i for i, r in enumerate(rows[:4]) if _BANNER.search(r[2])), None)
+        if banner is None:
+            return None
+        start = next((i for i in cand if i > banner), None)
+        if start is None:
+            return None
+        gap = 1.6
+    end = start + 1
+    while (end < len(rows) and end - start < 4 and rows[end][1] >= rows[start][1] - 0.7
+           and rows[end][0] - rows[end - 1][0] <= rows[start][1] * gap
+           and not (rows[end][0] - rows[end - 1][0] > rows[start][1] * 2 and _names(rows[end][2]))):
+        end += 1
+    return start, end
 
 
-def _clean_authors(line: str) -> str:
-    """저자 줄에서 소속 마커(위첨자 a,b, ∗ 등) 제거 → 'A, B' 형태."""
-    s = html.unescape(line)
-    s = re.sub(r"[∗*†‡§¶]", "", s)        # 각주/교신 마커
-    s = re.sub(r"\b[a-z]\b", "", s)        # 소속 표시용 단일 소문자
-    s = re.sub(r"\d", "", s)               # 위첨자 숫자
-    s = re.sub(r"\s*,\s*(,\s*)+", ", ", s)  # ", , ," → ", "
-    s = re.sub(r"\s{2,}", " ", s)
-    return s.strip(" ,;·")
-
-
-# 저자 줄 다음에 나오면 소속/본문 시작으로 간주하는 신호(여기서 수집 중단)
-_STOP = re.compile(
-    r"university|department|school|institute|college|avenue|street|\bst\.|\bemail\b|"
-    r"article\s*info|a\s*r\s*t\s*i\s*c\s*l\s*e|abstract|^jel\b|keywords|received|@|^\d",
+# 소속·주소·날짜 줄 — 저자가 아니다. 줄 전체를 건너뛴다.
+_AFFIL = re.compile(
+    r"universit|department|\bdept\b|school|institut|college|academy|avenue|street|\broad\b|\bemail\b|e-mail|@|"
+    r"research|\bbank\b|cent(?:er|re)\b|economics?\b|financ|business|management|laborator|faculty|foundation|"
+    r"reserve|\bnber\b|\bcepr\b|\bUSA?\b|\bUK\b|\bChina\b|\bKorea\b|\bpaper\b|\bdraft\b|\bversion\b|\bjournal\b|"
+    r"\bvol\b|https?:|www\.|\bdoi\b|author|received|accepted|\d|, [A-Z]{2}$|"
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b\.?,?$",
     re.I,
 )
+_STOP = re.compile(r"^(?:a\s?b\s?s\s?t\s?r\s?a\s?c\s?t|초록|요약|jel\b|key\s?words|article\s*info|introduction|1\.?\s+introduction)", re.I)
+_PARTICLE = {"de", "del", "della", "di", "da", "dos", "du", "la", "le", "van", "von", "der", "den", "ter", "bin", "al", "el"}
+
+
+def _is_name(s: str) -> bool:
+    if re.fullmatch(r"[가-힣]{2,4}", s):
+        return True
+    words = s.split()
+    if not 2 <= len(words) <= 5:
+        return False
+    if not all(w in _PARTICLE or re.fullmatch(r"[^\W\d_a-zß-ÿ][^\W\d_]*(?:[.'’‐-][^\W\d_]*)*\.?", w) for w in words):
+        return False
+    return len(words[-1].strip(".")) >= 2 and words[-1] not in _PARTICLE
+
+
+def _names(line: str) -> list[str]:
+    """한 줄이 통째로 저자 이름(들)이면 이름 목록, 아니면 []."""
+    s = re.sub(_MARKS + r"+", ",", line)
+    s = re.sub(r"(?<=[a-zà-ÿ.])\s+[a-z](?=\s*(?:,|$))", "", s)  # 소속 표시 소문자('Kim a, Lee b')
+    parts = [p.strip(" ,;·") for p in re.split(r",|;|&|\band\b|·", s)]
+    parts = [p for p in parts if p and not re.fullmatch(r"[a-z]|Jr\.?|Ph\.?D\.?", p)]
+    return parts if parts and all(_is_name(p) for p in parts) else []
+
+
+def _authors_after(rows: list[tuple[float, float, str]]) -> str | None:
+    """제목 다음 행들에서 저자를 모은다. 이름 줄만 받고 소속 줄은 건너뛰며, 초록·본문이 나오면 멈춘다."""
+    found: list[str] = []
+    size0: float | None = None
+    for _, size, text in rows[:30]:
+        if _STOP.search(text):
+            break
+        # 'Brad M. Barber*, John D. Lyon1' 의 위첨자 숫자는 떼고 본다
+        line = re.sub(r"(?<=[A-Za-zÀ-ÿ가-힣.,])\s?\d(?:\s?,\s?\d)*(?=\s*(?:,|$|and\b|&))", "", text)
+        if _AFFIL.search(line):
+            continue
+        if len(re.findall(r"\b[a-z]{2,}\b", re.sub(r"\band\b", "", line))) >= 4:
+            break  # 본문 문장
+        names = _names(line)
+        if not names or (size0 is not None and abs(size - size0) > 1.0):
+            continue
+        size0 = size if size0 is None else size0
+        found += [n for n in names if n not in found]
+    return ", ".join(found[:20]) or None
 
 
 def _norm(s: str) -> str:
-    s = re.sub(r"[‐‑‒–—−]", "-", s)  # 각종 하이픈/대시 통일
-    return re.sub(r"\s+", " ", s.strip().lower())
+    return re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", s).lower())
 
 
-def _authors_from_page1(doc: fitz.Document, title: str | None) -> str | None:
-    """1페이지에서 (제목 끝 다음 ~ STOP 신호 전)을 저자로 수집.
+def _find_title(rows: list[tuple[float, float, str]], title: str) -> tuple[int, int] | None:
+    """메타데이터 제목이 실제로 놓인 행 범위."""
+    want = _norm(title)
+    for i in range(len(rows)):
+        acc = ""
+        for j in range(i, min(i + 5, len(rows))):
+            acc += _norm(rows[j][2])
+            if acc == want:
+                return i, j + 1
+            if not acc or not want.startswith(acc):
+                break
+    return None
 
-    제목이 여러 줄로 쪼개질 수 있어, 메타데이터 제목과 줄을 누적 매칭해 제목 끝을 찾는다.
-    """
-    if not title:
-        return None
-    lines = [ln.strip() for ln in doc[0].get_text("text").split("\n") if ln.strip()]
-    tnorm = _norm(title)
 
-    # 제목 시작/끝 찾기: 누적 concat 이 tnorm 의 prefix 인 동안 제목으로 간주
-    title_end = -1
-    for i, ln in enumerate(lines):
-        if not _norm(ln) or _norm(ln) != tnorm and not tnorm.startswith(_norm(ln)):
-            continue
-        acc = _norm(ln)
-        j = i
-        while acc != tnorm and j + 1 < len(lines) and tnorm.startswith(acc):
-            j += 1
-            acc = _norm(acc + " " + lines[j])
-        if acc == tnorm:
-            title_end = j
-            break
-    if title_end < 0:
-        return None
-
-    # 제목 끝 다음부터 STOP 전까지 수집(최대 5줄 — 저자 줄이 여러 줄로 쪼개지는 경우)
-    collected: list[str] = []
-    for ln in lines[title_end + 1 : title_end + 6]:
-        if _STOP.search(ln):
-            break
-        collected.append(ln)
-    if not collected:
-        return None
-    cleaned = _clean_authors(" ".join(collected))
-    # 사람 이름다운가(대문자 시작 토큰 2개+, 전부 대문자 이름도 허용) + 제목 조각 아님
-    if len(re.findall(r"\b[A-ZÀ-Þ][A-Za-zÀ-ÿ’'.-]+", cleaned)) < 2:
-        return None
-    if _norm(cleaned) and _norm(cleaned) in tnorm:
-        return None
-    return cleaned
+def authors_from_blocks(texts: list[str], title: str | None) -> str | None:
+    """글자층이 없는 스캔본 — 추출된 1페이지 블록 글에서 저자를 찾는다."""
+    rows = [(0.0, 0.0, _tidy(re.sub(r"<[^>]+>|\$[^$]*\$", "", line))) for t in texts for line in (t or "").split("\n")]
+    span = _find_title(rows, title) if title else None
+    return _authors_after(rows[span[1] if span else 0:])
 
 
 def _journal_from_subject(subject: str | None) -> str | None:
@@ -172,6 +192,8 @@ def _journal_from_subject(subject: str | None) -> str | None:
     # 첫 콤마 또는 권/연도(숫자) 앞까지가 저널명
     m = re.split(r",|\s\d", s, maxsplit=1)
     name = m[0].strip()
+    if re.search(r"\btex\b|output|microsoft|acrobat", name, re.I):  # 조판기 이름
+        return None
     return name or None
 
 
@@ -183,13 +205,33 @@ def extract_paper_meta(pdf_path: Path) -> dict:
     """
     with fitz.open(pdf_path) as doc:
         md = doc.metadata or {}
-        title = _usable_title(html.unescape((md.get("title") or "").strip()))
-        if not title:
-            title = _title_from_page1(doc)
+        title = _usable_title(_tidy(md.get("title") or ""))
         journal = _journal_from_subject(md.get("subject"))
-        # 저자: 본문 파싱 우선(전체 목록), 실패 시 메타데이터(계정명 류 거부)
-        authors = _authors_from_page1(doc, title)
+        authors = None
+        if doc.page_count:
+            rows = _page_rows(doc[0])
+            span = _find_title(rows, title) if title else None
+            if span is None:
+                span = _title_rows(rows, doc[0].rect.height or 1)
+                if span and not title:
+                    title = " ".join(t for _, _, t in rows[span[0]:span[1]])[:300]
+            if span:
+                authors = _authors_after(rows[span[1]:])
+        if title:
+            title = re.sub(r"\s*" + _MARKS + r"+$", "", title)
         if not authors:
-            meta_author = html.unescape((md.get("author") or "").strip())
-            authors = meta_author if _plausible_authors(meta_author) else None
+            # 메타데이터 저자는 계정명·조판소 이름이 흔하다 → 이름 모양일 때만
+            names = _names(_tidy(md.get("author") or ""))
+            authors = ", ".join(names) or None
     return {"title": title, "authors": authors, "journal": journal}
+
+
+if __name__ == "__main__":  # 앱의 '자동 인식' — PDF 하나당 JSON 한 줄(실패하면 {})
+    import json
+    import sys
+
+    for arg in sys.argv[1:]:
+        try:
+            print(json.dumps(extract_paper_meta(Path(arg))))
+        except Exception:
+            print("{}")

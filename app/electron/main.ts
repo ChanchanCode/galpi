@@ -5,9 +5,9 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { watch, existsSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { appSupportDir, docsRoot } from "./paths";
-import { migratePlaintextKeys, patchSettings, readSettings, saveSettings } from "./settings";
+import { atomicWriteJson, migratePlaintextKeys, patchSettings, readSettings, saveSettings } from "./settings";
 import { registerAIService } from "./ai/service";
 import { disposePool } from "./ai/agyBackend";
 import { checkAndApply, fetchLatestRelease } from "./updater";
@@ -20,6 +20,7 @@ import { currentProcessing } from "./processing";
 import { cancelDocTranslation, waitForDocTranslation } from "./ai/translateDoc";
 import { closeCache } from "./ai/translationCache";
 import { loadFootnoteDocument } from "./footnoteDocument";
+import { readDocMeta, writeDocMeta } from "./docMeta";
 
 const isDev = !app.isPackaged;
 
@@ -136,10 +137,12 @@ ipcMain.handle("docs:list", async () => {
       const status = await readJson(path.join(root, e.name, "status.json"));
       const state = await readJson(path.join(root, e.name, "state.json"));
       const autoPdf = await readJson(path.join(root, e.name, "auto-pdf.json"));
+      const meta = readDocMeta(path.join(root, e.name));
       docs.push({
         doc_id: e.name,
-        title: doc.title,
-        authors: doc.authors ?? null,
+        title: meta.title ?? doc.title,
+        authors: meta.authors ?? doc.authors ?? null,
+        year: meta.year ?? doc.year ?? null,
         journal: doc.journal ?? null,
         page_count: doc.page_count,
         // 추출 진행 상태(없으면 done 으로 간주 = 레거시 단일추출 문서)
@@ -203,21 +206,105 @@ ipcMain.handle("export:saveHtml", async (_e, html: string, filename: string) => 
 });
 
 // ── 라이브러리 정리 (폴더 트리 + 문서 폴더배정/이름변경) ─────────────────
-// library.json: { folders: [{id,name,parentId}], docs: { [docId]: {folder, title} } }
+// library.json: { folders: [{id,name,parentId}], docs: { [docId]: {folder} } }
 function libraryPath(): string {
   return path.join(appSupportDir(), "library.json");
 }
-ipcMain.handle("library:load", async () => {
+type LibraryFile = { folders: { id: string; name: string; parentId: string | null }[]; docs: Record<string, { folder?: string | null; title?: string }> };
+async function loadLibrary(): Promise<LibraryFile> {
   const lib = (await readJson(libraryPath())) as any;
   return lib && typeof lib === "object" && Array.isArray(lib.folders)
     ? { folders: lib.folders, docs: lib.docs ?? {} }
     : { folders: [], docs: {} };
-});
-ipcMain.handle("library:save", async (_e, lib: unknown) => {
-  await fs.mkdir(appSupportDir(), { recursive: true });
-  await fs.writeFile(libraryPath(), JSON.stringify(lib, null, 2), "utf8");
+}
+// 읽고-고치고-쓰는 동안 다른 저장이 끼어들지 않게 한 줄로 세운다.
+let libraryChain: Promise<unknown> = Promise.resolve();
+function withLibrary<T>(fn: () => Promise<T>): Promise<T> {
+  const p = libraryChain.then(fn, fn);
+  libraryChain = p.catch(() => {});
+  return p;
+}
+ipcMain.handle("library:load", () => withLibrary(loadLibrary));
+ipcMain.handle("library:save", (_e, lib: unknown) => withLibrary(async () => {
+  await atomicWriteJson(libraryPath(), lib);
   return true;
+}));
+ipcMain.handle("library:assign", (_e, docIds: string[], folder: string) => withLibrary(async () => {
+  const lib = await loadLibrary();
+  if (!Array.isArray(docIds) || !lib.folders.some((f) => f.id === folder)) return false;
+  for (const id of docIds) lib.docs[String(id)] = { ...lib.docs[String(id)], folder };
+  await atomicWriteJson(libraryPath(), lib);
+  return true;
+}));
+// 예전 "이름 변경"은 library.json 에만 남아 PDF 파일명·리더에 안 쓰였다 → meta.json 으로 옮긴다.
+async function migrateRenames(): Promise<void> {
+  await withLibrary(async () => {
+    const lib = await loadLibrary();
+    let changed = false;
+    for (const [id, d] of Object.entries(lib.docs)) {
+      const dir = d.title ? docDirOf(id) : null;
+      if (!d.title || !dir) continue;
+      try {
+        const cur = readDocMeta(dir);
+        if (!cur.title) await writeDocMeta(dir, { ...cur, title: d.title });
+        delete d.title;
+        changed = true;
+      } catch {
+        /* 문서가 없다 — 이름을 버리지 않고 둔다 */
+      }
+    }
+    if (changed) await atomicWriteJson(libraryPath(), lib);
+  });
+}
+ipcMain.handle("docs:setMeta", async (_e, docId: string, meta: unknown) => {
+  const dir = docDirOf(docId);
+  if (!dir) return { error: "잘못된 문서 ID" };
+  try {
+    await writeDocMeta(dir, meta);
+    return { ok: true };
+  } catch (err) {
+    return { error: String((err as Error)?.message ?? err) };
+  }
 });
+// 원본 PDF 첫 쪽에서 제목·저자·연도만 다시 읽는다(MinerU 를 돌리지 않아 1초 안에 끝난다).
+interface DetectedMeta { title?: string | null; authors?: string | null }
+async function detectMeta(dirs: string[]): Promise<DetectedMeta[]> {
+  const py = await resolvePython();
+  if (!existsSync(py)) throw new Error("추출 엔진이 설치되지 않았습니다.");
+  const args = [path.join(pipelineScriptsDir(), "paper_meta.py"), ...dirs.map((d) => path.join(d, "source.pdf"))];
+  const out = await new Promise<string>((resolve, reject) => {
+    execFile(py, args, { timeout: 30_000 + dirs.length * 2000, maxBuffer: 16 << 20, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } },
+      (err, stdout) => (err ? reject(new Error("인식 실패")) : resolve(stdout)));
+  });
+  return out.trim().split("\n").map((l) => JSON.parse(l) as DetectedMeta);
+}
+ipcMain.handle("docs:detectMeta", async (_e, docId: string) => {
+  const dir = docDirOf(docId);
+  if (!dir) return { error: "잘못된 문서 ID" };
+  try {
+    const r = (await detectMeta([dir]))[0] ?? {};
+    return r.title || r.authors ? r : { error: "인식 실패" };
+  } catch (err) {
+    return { error: String((err as Error)?.message ?? err) };
+  }
+});
+// 제목·저자 인식이 좋아졌다 — 이미 들어 있는 문서에도 한 번만 적용한다. 직접 고친 항목은 건드리지 않는다.
+const META_REV = 1;
+async function refreshOldMeta(): Promise<void> {
+  if (((await readSettings()) as { metaRev?: number }).metaRev === META_REV) return;
+  const entries = await fs.readdir(docsRoot(), { withFileTypes: true }).catch(() => []);
+  const dirs = entries.filter((e) => e.isDirectory()).map((e) => path.join(docsRoot(), e.name))
+    .filter((d) => existsSync(path.join(d, "document.json")) && existsSync(path.join(d, "source.pdf")));
+  if (dirs.length) {
+    const found = await detectMeta(dirs); // 엔진이 없으면 여기서 던진다 → 다음 실행에 다시
+    if (found.length !== dirs.length) return;
+    for (const [i, dir] of dirs.entries()) {
+      const m = found[i];
+      await writeDocMeta(dir, { title: m.title, authors: m.authors, ...readDocMeta(dir) }).catch(() => {});
+    }
+  }
+  await patchSettings("metaRev", META_REV);
+}
 // 문서 영구 삭제 — docs/<docId> 폴더 제거. id 검증으로 경로 탈출 차단.
 // (문서 id 는 파일명의 한글 등 유니코드 글자를 그대로 쓴다 — ASCII 만 받으면 한글 이름 PDF 를 못 지운다.)
 ipcMain.handle("docs:delete", async (_e, docId: string) => {
@@ -311,7 +398,7 @@ async function startDocsWatcher() {
   await fs.mkdir(root, { recursive: true });
   try {
     watch(root, { recursive: true }, (_evt, filename) => {
-      if (filename && !/document\.json|status\.json|auto-pdf\.json/.test(String(filename))) return;
+      if (filename && !/document\.json|status\.json|meta\.json|auto-pdf\.json/.test(String(filename))) return;
       if (watchDebounce) clearTimeout(watchDebounce);
       watchDebounce = setTimeout(() => {
         for (const w of BrowserWindow.getAllWindows()) w.webContents.send("docs:changed");
@@ -501,6 +588,7 @@ app.whenReady().then(async () => {
     if (!img.isEmpty()) app.dock.setIcon(img);
   }
   await migratePlaintextKeys(); // settings.json 의 평문 API 키 → secrets.json (최초 1회)
+  await migrateRenames(); // 예전 이름 변경 → meta.json (최초 1회)
   await loadLedger(); // 사용량 원장을 인메모리 집계로 (§4.1)
   registerAIService();
   registerChatService();
@@ -513,6 +601,7 @@ app.whenReady().then(async () => {
   const win = createWindow();
   await sweepStaleExtracting(); // 지난 실행에서 고착된 '추출 중' 문서 → error 로 복구 가능하게
   startDocsWatcher();
+  void refreshOldMeta().catch((err) => console.warn("[meta] 갱신 실패:", err));
   // 실행할 때마다 업데이트 확인(패키징 빌드만; dev 제외). UI 가 먼저 뜨도록 잠시 뒤.
   if (!isDev) setTimeout(() => void checkAndApply(win, false, disposePool), 2500);
   app.on("activate", () => {
